@@ -15,6 +15,7 @@ function representations(scan: Report, layout?: Layout) {
     history: scan.ledger.editions.map(edition => ({
       name: edition.begin.batch,
       range: edition.byteRange,
+      ranges: edition.ranges,
       evidence: edition.samples.map(({sample, frame, payload, checksum}) => ({
         strip:sample.strip, frame, payload, checksum,
       })),

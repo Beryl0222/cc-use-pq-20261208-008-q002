@@ -82,6 +82,7 @@ async function inspect(path: string, options: Options, chunk: number) {
   const report = await scanFile(path,{chunk, resume, salvage});
   if (options.has('save')) await writeJson(options.get('save'),report.cursor);
   return { cursor: report.cursor, failure: report.failure, received: report.consumed, newlySeen: report.newReceipts,
+    open: report.ledger.open, pending: report.ledger.pending, refused: report.ledger.refused,
     summaries: report.ledger.current().map(edition => summarize(edition)) };
 }
 

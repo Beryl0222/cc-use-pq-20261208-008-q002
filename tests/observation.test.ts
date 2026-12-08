@@ -26,6 +26,7 @@ test('同批次内容相同的重传只留一版，取消和重传仍各有收�
   assert.equal(ledger.editions[0].byteRange.from,0);
   assert.equal(ledger.offset,data.length);
   assert.ok(last.byteRange.from > first.byteRange.to);
+  assert.equal(ledger.editions[0].ranges.length,5);
 });
 
 test('冲突重传、序号错乱、错误批次、缺尾和倒序版本互不混淆', async () => {
@@ -35,8 +36,8 @@ test('冲突重传、序号错乱、错误批次、缺尾和倒序版本互不�
     {name:'sequence',events:[...valid,begin('y',2),sample('y',2)]},
     {name:'batch',events:[...valid,begin('y',1),sample('z',1)]},
     {name:'open-batch',events:[...valid,begin('y',1),sample('y',1)]},
-    {name:'observation-order',events:[...valid,...batch('y',day(7))]},
-    {name:'nested-begin',events:[...valid,begin('y',0),begin('z',0)]},
+    {name:'observation-order',events:[...valid,...batch('y',day(8))]},
+    {name:'duplicate-begin',events:[...valid,begin('y',0),begin('y',0)]},
     {name:'duplicate-strip',events:[...valid,begin('y',2),sample('y',1),sample('y',2,{strip:'band1'})]},
     {name:'count',events:[...valid,begin('y',2),sample('y',1),end('y',1)]},
   ];

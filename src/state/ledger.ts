@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { demand, type Begin, type Located, type Sample } from '../protocol/events.js';
+import { demand, type Begin, type End, type Located, type Sample } from '../protocol/events.js';
 import type { Bytes } from '../wire/frames.js';
 
 export type SampleEvidence = { sample: Sample; frame: Bytes; payload: Bytes; checksum: string };
@@ -9,12 +9,20 @@ interface OpenBatch {
   from: number;
   samples: SampleEvidence[];
   strips: Set<string>;
+  ranges: Bytes[];
+}
+
+interface Refused {
+  opener: Begin;
+  next: number;
+  strips: Set<string>;
 }
 
 export interface Edition {
   begin: Begin;
   samples: SampleEvidence[];
   byteRange: Bytes;
+  ranges: Bytes[];
   digest: string;
 }
 
@@ -22,16 +30,23 @@ export interface Receipt {
   batch: string;
   district: string;
   observed: string;
-  outcome: 'published' | 'replay' | 'cancelled';
+  outcome: 'published' | 'replay' | 'cancelled' | 'rejected';
+  reason?: 'open-capacity';
   received: number;
   byteRange: Bytes;
+  ranges: Bytes[];
   digest: string | null;
 }
 
 export const maxBatches = 6000;
+export const maxOpen = 8;
 
 function order(left: string, right: string): number {
   return left < right ? -1 : Number(left > right);
+}
+
+function span(ranges: Bytes[]): Bytes {
+  return { from: Math.min(...ranges.map(row => row.from)), to: Math.max(...ranges.map(row => row.to)) };
 }
 
 function shape(open: OpenBatch) {
@@ -43,7 +58,8 @@ function identify(open: OpenBatch): string {
 }
 
 export class Ledger {
-  private active: OpenBatch | null = null;
+  private active = new Map<string, OpenBatch>();
+  private rejected = new Map<string, Refused>();
   private registered = new Map<string, Edition>();
   private latestByDistrict = new Map<string, Edition>();
   private terminalOffset = 0;
@@ -55,6 +71,12 @@ export class Ledger {
   get offset(): number { return this.terminalOffset; }
   get sequence(): number { return this.terminalCount; }
   get fingerprint(): string { return this.chain; }
+
+  get open(): string[] { return [...this.active.keys()].sort(order); }
+
+  get refused(): string[] { return [...this.rejected.keys()].sort(order); }
+
+  get pending(): number { return this.active.size; }
 
   get editions(): Edition[] {
     return [...this.registered.values()];
@@ -77,9 +99,22 @@ export class Ledger {
 
   private begin(located: Located, event: Begin): void {
     const at = located.frame.from;
-    demand(!this.active, 'nested-begin', at, '上一个观测批次仍在接收中');
+    demand(!this.active.has(event.batch), 'duplicate-begin', at, '该批次已经在接收中');
     demand(this.terminalCount < maxBatches, 'capacity', at, '已达到本次复核上限');
-    this.active = { opener: event, from: at, samples: [], strips: new Set() };
+    const byteRange = { from: at, to: located.frame.to };
+    // 新的登记尝试取代此前被拒的同一批次。
+    this.rejected.delete(event.batch);
+    if (this.active.size >= maxOpen) {
+      // 拒绝只落在新登记上，已打开的批次继续接收，便于其余小组收齐后交付。
+      this.rejected.set(event.batch, { opener: event, next: 1, strips: new Set() });
+      this.record({ batch: event.batch, district: event.district, observed: event.observed,
+        outcome: 'rejected', reason: 'open-capacity', received: 0, byteRange,
+        ranges: [byteRange], digest: null });
+      return;
+    }
+    this.active.set(event.batch, {
+      opener: event, from: at, samples: [], strips: new Set(), ranges: [byteRange],
+    });
   }
 
   private append(open: OpenBatch, located: Located, event: Sample): void {
@@ -92,44 +127,68 @@ export class Ledger {
     open.samples.push({ sample: event, frame: located.frame, payload: located.payload, checksum: located.checksum });
   }
 
-  private commit(open: OpenBatch, bytes: Bytes): void {
+  private commit(open: OpenBatch, ranges: Bytes[], bytes: Bytes): void {
     demand(open.samples.length === open.opener.count, 'count', bytes.to, '已收观测数量与登记不符');
     const digest = identify(open);
     const { batch, district, observed } = open.opener;
     const previous = this.registered.get(batch);
     if (previous) {
       demand(previous.digest === digest, 'identity-conflict', bytes.to, '批次编号已经绑定不同观测');
-      this.record({ batch, district, observed, byteRange: bytes, outcome: 'replay', received: open.samples.length, digest });
+      this.record({ batch, district, observed, byteRange: bytes, ranges, outcome: 'replay',
+        received: open.samples.length, digest });
       return;
     }
     const current = this.latestByDistrict.get(district);
-    demand(!current || current.begin.observed < observed, 'observation-order', bytes.to, '同一区域需要更新的观测时刻');
+    demand(!current || current.begin.observed !== observed, 'observation-order', bytes.to,
+      '同一区域同一时刻不能登记两版观测');
     demand(this.retainedSamples + open.samples.length <= 80_000, 'capacity', bytes.to, '已达到本次观测留存上限');
-    const edition = { begin: open.opener, samples: open.samples, byteRange: bytes, digest };
+    const edition = { begin: open.opener, samples: open.samples, byteRange: bytes, ranges, digest };
     this.retainedSamples += open.samples.length;
     this.registered.set(batch, edition);
-    this.latestByDistrict.set(district, edition);
-    this.record({ batch, district, observed, byteRange: bytes, outcome: 'published', received: open.samples.length, digest });
+    // 晚到的较早观测保留在历史中，最新视图只按观测时刻前移。
+    if (!current || current.begin.observed < observed) this.latestByDistrict.set(district, edition);
+    this.record({ batch, district, observed, byteRange: bytes, ranges, outcome: 'published',
+      received: open.samples.length, digest });
+  }
+
+  private discard(refused: Refused, located: Located, event: Sample | End): void {
+    const at = located.frame.from;
+    if (event.kind === 'sample') {
+      demand(event.seq === refused.next, 'sequence', at, '观测编号不连续');
+      demand(refused.next <= refused.opener.count, 'count', at, '超过登记的观测记录数');
+      demand(!refused.strips.has(event.strip), 'duplicate-strip', at, '一个批次不能重复登记条带');
+      refused.strips.add(event.strip);
+      refused.next++;
+      return;
+    }
+    demand(event.count === refused.next - 1, 'count', at, '收尾记录数与暂存记录不一致');
+    // 拒绝在登记时已经明确返回；后续收尾不再产生收据。
+    this.rejected.delete(event.batch);
   }
 
   apply(located: Located): void {
     const { event, frame } = located;
     if (event.kind === 'begin') { this.begin(located, event); return; }
-    const open = this.active;
-    demand(open && event.batch === open.opener.batch, 'batch', frame.from, '事件与当前观测批次不符');
+    const refused = this.rejected.get(event.batch);
+    if (refused) { this.discard(refused, located, event); return; }
+    const open = this.active.get(event.batch);
+    demand(open, 'batch', frame.from, '事件批次没有打开');
+    open.ranges.push({ from: frame.from, to: frame.to });
     if (event.kind === 'sample') { this.append(open, located, event); return; }
     demand(event.count === open.samples.length, 'count', frame.from, '收尾记录数与暂存记录不一致');
-    const byteRange = { from: open.from, to: frame.to };
+    const ranges = [...open.ranges];
+    const byteRange = span(ranges);
     if (event.kind === 'commit') {
-      this.commit(open, byteRange);
+      this.commit(open, ranges, byteRange);
     } else {
       this.record({ batch: open.opener.batch, district: open.opener.district, observed: open.opener.observed,
-        byteRange, received: open.samples.length, outcome: 'cancelled', digest: null });
+        byteRange, ranges, received: open.samples.length, outcome: 'cancelled', digest: null });
     }
-    this.active = null;
+    this.active.delete(event.batch);
   }
 
   finish(at: number): void {
-    demand(!this.active, 'open-batch', at, '观测流结束时仍有未提交批次');
+    demand(this.active.size === 0, 'open-batch', at,
+      '观测流结束时仍有未提交批次' + (this.active.size ? ': ' + this.open.join(',') : ''));
   }
 }

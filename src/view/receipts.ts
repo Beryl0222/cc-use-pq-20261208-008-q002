@@ -1,7 +1,7 @@
 import { demand, integer, key } from '../protocol/events.js';
 import type { Ledger, Receipt } from '../state/ledger.js';
 
-const outcomes = ['published','replay','cancelled'] as const;
+const outcomes = ['published','replay','cancelled','rejected'] as const;
 type Outcome = Receipt['outcome'];
 
 export function outcomeFor(value: string): Outcome {

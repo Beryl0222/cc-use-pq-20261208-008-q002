@@ -86,7 +86,7 @@ export function summarize(edition: Edition, request?: { sector: string; from: nu
     sectors.push({ sector: name, spans, lengths });
   }
   return { district: edition.begin.district, batch: edition.begin.batch, observed: edition.begin.observed,
-    digest: edition.digest, byteRange: edition.byteRange, sectors };
+    digest: edition.digest, byteRange: edition.byteRange, ranges: edition.ranges, sectors };
 }
 
 export function explain(edition: Edition, strip: string): SampleEvidence | null {
